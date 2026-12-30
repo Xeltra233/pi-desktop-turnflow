@@ -45,6 +45,27 @@ async function setup(t) {
   s.prompts=()=>s.ops('agent/prompt').map(p=>p.sessionId);
   return s;
 }
+const persistentCap='本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。';
+const codedCap='Error Code invalid_request_error: '+persistentCap;
+for(const message of [codedCap, '400: '+JSON.stringify({error:{type:'invalid_request_error',param:'invalid_request_error',message:persistentCap}}),
+  'Error Code invalid_request_error: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）']) {
+  test('cumulative cap hands off once: '+message,async t=>{
+    const s=await setup(t);
+    s.sessions.A.messages=[{...limit,error:{message}}];
+    await s.fire(ended('A','sourceTurn','error'));
+    await s.fire(ended('A','sourceTurn','error'));
+    assert.equal(s.next,1);assert.deepEqual(s.prompts(),['N1']);
+  });
+}
+test('incomplete, quoted and unrelated cumulative errors leave the source active',async t=>{
+  const s=await setup(t);
+  for(const message of ['log: '+codedCap,codedCap+' extra',codedCap.replace('100','101'),
+    codedCap.replace('请新开会话继续','请稍后重试'),codedCap.replace('invalid_request_error','server_error')]) {
+    s.sessions.A.messages=[{...limit,error:{message}}];
+    await s.fire(ended('A','sourceTurn','error'));
+  }
+  assert.equal(s.next,0);assert.deepEqual(s.prompts(),[]);
+});
 test('late completion goes only to the successor even after reload, exactly once',async t=>{
   const s=await setup(t);
   await s.tool('A','spawn',{task:'check',notifyOnCompletion:true});
