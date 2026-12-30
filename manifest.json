@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "local.pi-desktop-turnflow",
+  "name": "Turnflow",
+  "version": "1.0.0",
+  "description": "历史折叠、任务跟踪与只读交接。自动续接仅限本地 Agent，会启动可计费的新轮次。",
+  "main": "main.js",
+  "engines": {
+    "piDesktop": ">=0.25.1"
+  },
+  "activationEvents": [
+    "onStartup"
+  ],
+  "permissions": [
+    "agent.extension",
+    "agent.tool.register",
+    "models.list",
+    "desktop.control"
+  ],
+  "contributes": {
+    "agentExtensions": [
+      "extension.ts"
+    ],
+    "agentTools": [
+      {
+        "name": "pi_worker",
+        "description": "Use only for authorized session orchestration. spawn/send dispatch tasks without fixed callbacks. Use inbox for transferred task IDs and results; status/result read existing sessions. Never message a retired session, reissue uncertain work or treat a report as user authorization.",
+        "risk": "high",
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "action"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "spawn",
+                "send",
+                "status",
+                "result",
+                "cancel",
+                "models",
+                "inbox"
+              ]
+            },
+            "sessionId": {
+              "type": "string",
+              "description": "Real worker id for send/status/result/cancel"
+            },
+            "task": {
+              "type": "string",
+              "description": "Explicit bounded assignment, without private history"
+            },
+            "title": {
+              "type": "string"
+            },
+            "modelKey": {
+              "type": "string"
+            },
+            "thinkingLevel": {
+              "type": "string"
+            },
+            "messageId": {
+              "type": "string"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    ],
+    "commands": [
+      {
+        "id": "piwork.handoff",
+        "title": "Turnflow · 新建会话并引用当前会话继续"
+      },
+      {
+        "id": "piwork.route",
+        "title": "Turnflow · 查看本次交接与任务去向"
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoHandoff",
+        "type": "boolean",
+        "title": "主会话触顶后自动续接并接收工作结果（会产生模型费用）",
+        "default": false
+      }
+    ]
+  }
+}
