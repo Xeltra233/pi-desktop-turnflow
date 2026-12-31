@@ -45,6 +45,27 @@ async function setup(t) {
   s.prompts=()=>s.ops('agent/prompt').map(p=>p.sessionId);
   return s;
 }
+test('light rescue leaves an empty or busy source writable without submitting',async t=>{
+  const s=await setup(t);
+  await s.commands['piwork.rescue']();
+  s.sessions.A.messages=[{role:'user',content:'task'}];
+  s.busy='A';await s.commands['piwork.rescue']();
+  assert.equal(s.next,0);assert.deepEqual(s.prompts(),[]);
+});
+test('light rescue is local, bounded and carries neither attachments nor raw errors',async t=>{
+  const s=await setup(t);
+  s.sessions.A.messages=[{role:'user',content:[{type:'text',text:'original goal'},{type:'image',data:'BINARY'}]},
+    {role:'assistant',status:'complete',content:'progress '+ '中'.repeat(50000)},
+    {role:'user',content:'latest correction'}, {...limit,error:{message:'413 private body'}}];
+  await s.commands['piwork.rescue']();
+  await s.commands['piwork.rescue']();
+  assert.deepEqual(s.prompts(),['N1']);
+  const [p]=s.ops('agent/prompt');
+  assert.equal(p.permissionMode,'ask');
+  assert.ok(Buffer.byteLength(p.content)<26000);
+  assert.match(p.content,/original goal.*progress.*latest correction/s);
+  assert.doesNotMatch(p.content,/BINARY|private body/);
+});
 const persistentCap='本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。';
 const codedCap='Error Code invalid_request_error: '+persistentCap;
 for(const message of [codedCap, '400: '+JSON.stringify({error:{type:'invalid_request_error',param:'invalid_request_error',message:persistentCap}}),
