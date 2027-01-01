@@ -12,7 +12,7 @@ const { join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 const collab = (action, data) => invoke('session/collaboration/'+action, data);
 const settings = async () => (await pi.plugin.getSettings()).autoHandoff === true;
-let state, file, stopped=false, tail=Promise.resolve();
+let state, file, receiver, stopped=false, tail=Promise.resolve();
 // One writer per plugin process. An incomplete handoff stays fenced across reloads.
 function serial(fn) {
   const work=tail.then(()=>{if (stopped) throw Error('Turnflow 已停止');return fn();});
@@ -63,12 +63,13 @@ async function handoff(id,turnId,light=false) {
   const automatic=!!turnId;
   if (!validId(id)) return;
   const prior=outgoing(id);
-  if (prior) return automatic?undefined:toast(label(prior));
+  // A blocked automatic handoff has not attempted creation. Only a person may retry it.
+  if (prior && (automatic || prior.to || prior.phase!=='已触顶，原会话只读')) return automatic?undefined:toast(label(prior));
   const source=await snapshot(id);
   if (!source) return automatic?undefined:toast('请选用绑定模型的本地普通 Agent 会话。','warn');
   const row=source.messages?.at(-1);
   if (automatic && (row?.turnId!==turnId || !await hardLimit(row))) return;
-  const move={from:id,phase:'已触顶，原会话只读'};
+  const move=prior??{from:id,phase:'已触顶，原会话只读'};
   // Do not create autonomous loops or promote a worker to coordinator.
   const active=await pi.session.getActive();
   const selected=active?.sessionId===id && active.projectPath===source.projectPath && !active.activeTurn;
@@ -90,7 +91,8 @@ async function handoff(id,turnId,light=false) {
     excerpt='\n仅携带文字摘录，不含附件。必要材料缺失时先询问。'+JSON.stringify(notes);
   }
   move.phase='创建未确认，勿重复提交';
-  state.moves.push(move); save();
+  if (!prior) state.moves.push(move);
+  save();
   try {
     const {projectPath,providerId,modelId,thinkingLevel,mode}=source;
     // session/create uses the host's default (inherit). Every automatic prompt
@@ -230,6 +232,28 @@ async function worker(args, ctx) {
 }
 
 
+// Desktop runs slash commands in a separate process. Claim an empty, short-lived
+// directory in plugin-private storage once; never replay files found on startup.
+function listenForContinue(dir) {
+  const started=Date.now();
+  const watcher=fs.watch(dir,{persistent:false},(event,name)=>{
+    if (stopped || event!=='rename' || !name) return;
+    const match=/^continue\.(\d{13})\.([a-zA-Z0-9_-]{1,64})\.[a-f0-9-]{36}$/.exec(name);
+    if (!match || +match[1]<started) return;
+    const expires=+match[1]+1500;
+    if (Date.now()>expires || +match[1]>Date.now()) return;
+    try { fs.rmdirSync(join(dir,name)); }
+    catch (err) {
+      if (err.code!=='ENOENT') console.warn('Turnflow: could not claim continue request');
+      return;
+    }
+    serial(()=>Date.now()>expires ? toast('续接请求已过期，请重新输入命令。','warn') : handoff(match[2]))
+      .catch(()=>console.warn('Turnflow: manual handoff not confirmed'));
+  });
+  watcher.on('error',()=>{watcher.close();console.warn('Turnflow: use the handoff command in the palette');});
+  return watcher;
+}
+
 async function command(name) {
   const current=await pi.session.getActive();
   if (!validId(current?.sessionId)) return toast('请先选择本地会话。','warn');
@@ -241,7 +265,8 @@ async function command(name) {
 }
 module.exports={
   async onLoad() {
-    file=join(await pi.plugin.getDataPath(),'turnflow.json');
+    const dir=await pi.plugin.getDataPath();
+    file=join(dir,'turnflow.json');
     try { state=JSON.parse(fs.readFileSync(file,'utf8')); }
     catch (e) { if(e.code!=='ENOENT') throw e; state={moves:[],jobs:[]}; }
     if (!Array.isArray(state.moves)||!Array.isArray(state.jobs)) throw Error('交接记录格式不正确');
@@ -249,9 +274,11 @@ module.exports={
     for (const c of commands) await pi.commands.register({...c,run:()=>serial(()=>command(c.id)).catch(()=>toast('操作未确认，请检查授权和交接记录。','error'))});
     await pi.agent.registerTool({...agentTools[0],execute:(args,ctx)=>serial(()=>worker(args,ctx))});
     pi.events.on('session:turnEnded',onEnd);
+    try { receiver=listenForContinue(dir); }
+    catch { console.warn('Turnflow: use the handoff command in the palette'); }
   },
   async onUnload() {
-    stopped=true;pi.events.off('session:turnEnded',onEnd);await tail;
+    stopped=true;receiver?.close();pi.events.off('session:turnEnded',onEnd);await tail;
     await pi.agent.unregisterTool('pi_worker');
     for (const c of pi.plugin.getManifest().contributes.commands) await pi.commands.unregister(c.id);
   }

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.pi-desktop-turnflow",
   "name": "Turnflow",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "历史折叠、任务跟踪与只读交接。自动续接仅限本地 Agent，会启动可计费的新轮次。",
   "main": "main.js",
   "engines": {

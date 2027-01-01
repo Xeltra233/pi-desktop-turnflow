@@ -7,7 +7,9 @@ const manifest=require('./manifest.json');
 const limit={role:'assistant',status:'error',turnId:'sourceTurn',error:{message:'400 (type=invalid_request_error param=session_turn_limit_exceeded)'}};
 const ended=(sessionId,turnId,reason='completed')=>({sessionId,turnId,reason});
 async function setup(t) {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'turnflow-'));
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'turnflow-'));
+  const dir=path.join(root,'data',manifest.id);
+  fs.mkdirSync(dir,{recursive:true});
   const s={auto:true,active:'A',calls:[],notes:[],ready:false,events:{},commands:{},sessions:{},next:0};
   const session=id=>({id,mode:'agent',source:'desktop',projectPath:'/project',providerId:'p',modelId:'m',thinkingLevel:'high',permissionMode:'ask',messages:[]});
   s.sessions.A=session('A');s.sessions.B=session('B');
@@ -37,7 +39,8 @@ async function setup(t) {
       }
     }}};
   s.load=async()=>{delete require.cache[require.resolve('./main.js')];s.mod=require('./main.js');await s.mod.onLoad()};
-  await s.load();t.after(async()=>{await s.mod.onUnload();delete global.pi;fs.rmSync(dir,{recursive:true,force:true})});
+  s.root=root;
+  await s.load();t.after(async()=>{await s.mod.onUnload();delete global.pi;fs.rmSync(root,{recursive:true,force:true})});
   s.tool=(sessionId,action,args={})=>s.run({action,...args},{sessionId,mode:'agent',turnId:'dispatch',modelKey:'p/m',thinkingLevel:'high'});
   s.fire=event=>s.events['session:turnEnded'](event);
   s.hard=async()=>{s.sessions.A.messages=[limit];await s.fire(ended('A','sourceTurn','error'))};
@@ -69,6 +72,8 @@ test('light rescue is local, bounded and carries neither attachments nor raw err
 const persistentCap='本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。';
 const codedCap='Error Code invalid_request_error: '+persistentCap;
 for(const message of [codedCap, '400: '+JSON.stringify({error:{type:'invalid_request_error',param:'invalid_request_error',message:persistentCap}}),
+  '✘ '+codedCap.replace(': ',': GPT '),codedCap+' extra',codedCap.replace('100','101'),
+  '当前对话请求次数已达上限，请另开一个新对话',
   'Error Code invalid_request_error: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）']) {
   test('cumulative cap hands off once: '+message,async t=>{
     const s=await setup(t);
@@ -80,7 +85,8 @@ for(const message of [codedCap, '400: '+JSON.stringify({error:{type:'invalid_req
 }
 test('incomplete, quoted and unrelated cumulative errors leave the source active',async t=>{
   const s=await setup(t);
-  for(const message of ['log: '+codedCap,codedCap+' extra',codedCap.replace('100','101'),
+  for(const message of ['log: '+codedCap,'400 账户累计调用已达上限，请新开会话','当前会话上下文过长，请新开会话',
+    '当前会话请求体已达上限，请新开会话','本会话每分钟请求次数已达上限，请稍后重试或新开会话',
     codedCap.replace('请新开会话继续','请稍后重试'),codedCap.replace('invalid_request_error','server_error')]) {
     s.sessions.A.messages=[{...limit,error:{message}}];
     await s.fire(ended('A','sourceTurn','error'));
@@ -134,6 +140,9 @@ test('another hard limit fences a successor even if the worker finishes first',a
   s.sessions.N1.messages=[limit];s.ready=true;await s.fire(ended('B','work'));
   await s.fire(ended('N1','sourceTurn','error'));assert.deepEqual(s.prompts(),['N1']);
   await assert.rejects(s.tool('B','send',{sessionId:'N1',task:'late'}),/只读/);
+  s.active='N1';await s.commands['piwork.handoff']();await s.commands['piwork.handoff']();
+  assert.deepEqual(s.prompts(),['N1','N2']);
+  assert.match(s.ops('agent/prompt').at(-1).content,/session\/N1/);
 });
 test('host settlement lag and busy successor defer a single notice until idle',async t=>{
   const s=await setup(t);await s.tool('A','spawn',{task:'work'});await s.hard();
@@ -143,6 +152,26 @@ test('host settlement lag and busy successor defer a single notice until idle',a
   s.sessions.N1.messages=[{role:'assistant',status:'complete',turnId}];s.busy=null;
   await s.fire(ended('N1',turnId));await s.fire(ended('N1',turnId));
   assert.deepEqual(s.prompts(),['N1','N1']);
+});
+test('slash continue routes only the selected idle session, even without an error or automation',async t=>{
+  const s=await setup(t);s.auto=false;
+  s.sessions.A.messages=[{role:'assistant',status:'complete',content:'finished'}];
+  const installed=path.join(s.root,'installed',manifest.id);
+  fs.mkdirSync(installed,{recursive:true});
+  for(const f of ['extension.ts','folding.mjs','rescue.mjs']) fs.copyFileSync(path.join(__dirname,f),path.join(installed,f));
+  const {default:extension}=await import(require('node:url').pathToFileURL(path.join(installed,'extension.ts')));
+  let run;
+  extension({on(){},registerCommand(name,cmd){if(name==='turnflow')run=cmd.handler;}});
+  const ctx={isIdle:()=>true,hasPendingMessages:()=>false,model:{provider:'p'},sessionManager:{getSessionId:()=>'A'},
+    ui:{notify:msg=>assert.fail(msg)}};
+  s.active='B';await run('continue',ctx);await s.commands['piwork.route']();
+  s.active='A';s.busy='A';await run('continue',ctx);await s.commands['piwork.route']();
+  assert.equal(s.next,0);s.busy=null;
+  await run('continue',ctx);await s.commands['piwork.route']();
+  assert.deepEqual(s.prompts(),['N1']);
+  assert.match(s.ops('agent/prompt')[0].content,/session\/A/);
+  assert.equal(s.ops('agent/prompt')[0].permissionMode,'ask');
+  assert.deepEqual(fs.readdirSync(path.join(s.root,'data',manifest.id)),['turnflow.json']);
 });
 test('manual handoff is explicit, not inferred from an unrelated new session',async t=>{
   const s=await setup(t);s.auto=false;await s.hard();s.active='B';

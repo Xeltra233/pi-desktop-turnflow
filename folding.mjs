@@ -2,29 +2,32 @@
 // Match the error parameter, never prose that merely mentions the limit.
 const TURN_LIMIT_PARAM = /(?:^|[\s(])param=session_turn_limit_exceeded(?=$|[\s)])|"param"\s*:\s*"session_turn_limit_exceeded"/;
 
-// Both formats use a generic error code. Require the full notice in a known envelope.
-const CALL_LIMIT_NOTICE = String.raw`本会话累计调用已达\s*100\s*次上限，(?:请新开会话继续（前面已合格记录不受影响）|跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。)`;
-const HTTP_CALL_LIMIT = new RegExp(String.raw`^(?:Request failed:\s*)?400\s+${CALL_LIMIT_NOTICE}\s*\(type=invalid_request_error\s+param=invalid_request_error\)(?:\s+raw-http-request=[^\r\n]+)?$`);
-const CODE_CALL_LIMIT = new RegExp(String.raw`^Error Code invalid_request_error:\s*${CALL_LIMIT_NOTICE}$`);
-
-// OpenAI-compatible transports in Pi include the parsed HTTP body in the error.
-const PI_HTTP_BODY = /^(?:400: |[^\r\n]+ API error \(400\): )(\{[\s\S]*\})$/;
-const EXACT_NOTICE = new RegExp(`^${CALL_LIMIT_NOTICE}$`);
+// A generic code isn't enough. Match the session quota and the suggested remedy,
+// not the model, numeric limit, exact wording or trailing provider notes.
 function isCallLimit(message) {
   if (message?.role !== "assistant" || message.stopReason !== "error" || typeof message.errorMessage !== "string") return false;
-  const text = message.errorMessage.trim();
-  if (HTTP_CALL_LIMIT.test(text) || CODE_CALL_LIMIT.test(text)) return true;
-  const match = PI_HTTP_BODY.exec(text);
-  if (!match) return false;
-  let body;
-  try {
-    body = JSON.parse(match[1]);
-  } catch {
-    return false;
+  let text = message.errorMessage.trim().replace(/^[✘✖×\s]+/u, "");
+  if (TURN_LIMIT_PARAM.test(text)) return false;
+  const http = /^(?:(?:Request failed:|HTTP)\s*|[^\r\n]+? API error \()?(\d{3})\b\)?[:：]?\s*/i.exec(text);
+  if (http) {
+    if (http[1] !== "400") return false;
+    text = text.slice(http[0].length);
   }
-  const error = body.error ?? body;
-  return error.type === "invalid_request_error" && error.param === "invalid_request_error" &&
-    typeof error.message === "string" && EXACT_NOTICE.test(error.message.trim());
+  if (/^(?:log|日志|引用|example|示例)\s*[:：]|[:：]\s*(?:Request failed:|400\b)/i.test(text)) return false;
+  if (text.startsWith("{")) {
+    let body;
+    try { body = JSON.parse(text); } catch { return false; }
+    const error = body.error ?? body;
+    if (typeof error.message !== "string" || (error.type && error.type !== "invalid_request_error") ||
+        (error.param && error.param !== "invalid_request_error")) return false;
+    text = error.message;
+  }
+  const code = /\bError\s+Code\s+([\w-]+)/i.exec(text);
+  if (code && code[1].toLowerCase() !== "invalid_request_error") return false;
+  const notice = text.split(/\s+raw-http-request=/i, 1)[0].replace(/\s+/g, "");
+  if (/请求(?:体|大小|长度)|每(?:秒|分钟|小时)|上下文长度|(?:未|没有)(?:达到?|超出)|(?:无需|不必|不要|禁止)(?:新开|另开|新建|开启|创建)/.test(notice)) return false;
+  return /(?:会话|对话)[^。；]{0,24}(?:调用|请求)[^。；]{0,32}(?:上限|限额|耗尽|用尽|用完|超限)/.test(notice) &&
+    /(?:(?:新开|另开|新建|重开)(?:一?个)?新?|(?:开|开启|开始|创建|打开|切换到|换到|换|使用)(?:一?个)?新)(?:会话|对话)/.test(notice);
 }
 const CHECKPOINT = { max: 85, keep: 30 };
 const LIGHT = { max: 85, keep: 12 };
